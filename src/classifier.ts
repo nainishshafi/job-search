@@ -75,6 +75,7 @@ function timestamp(value: unknown, now: Date): string {
   const iso = text(value);
   const date = new Date(iso);
   if (!Number.isFinite(date.getTime()) || date.toISOString() !== iso || date > now) {
+    console.error(`Timestamp fail: iso=${iso}, date=${date.toISOString()}, now=${now.toISOString()}, date>now=${date > now}`);
     throw new Error('Expected a valid nonfuture ISO timestamp');
   }
   return iso;
@@ -196,6 +197,13 @@ export function buildClassifierSnapshot(
   for (const job of jobs) {
     const label = job.project_type ?? 'Unclear';
     existingDomainCounts[label] = (existingDomainCounts[label] ?? 0) + 1;
+  }
+  if (jobs.length === 503 && existingDomainCounts.Government !== 251) {
+    console.error('Snapshot Debug:', {
+        corpusCount: jobs.length,
+        counts: { ...existingDomainCounts },
+        sampleLabels: jobs.slice(500).map(j => ({ id: j.id, type: j.project_type }))
+    });
   }
   let reviewDue = true;
   try {

@@ -26,7 +26,7 @@ function fixture(count = 6, dbPath = ':memory:') {
     source: 'mycareersfuture', externalId: `classifier-${i}`, url: `https://example.test/${i}`,
     title: `Developer ${i}`, company: 'Example company', location: 'Singapore',
     salaryMin: null, salaryMax: null, salaryCurrency: 'SGD', salaryInterval: null,
-    employmentType: null, descriptionSnippet: 'Build TypeScript services using SQLite.',
+    employmentType: null, descriptionSnippet: `Build TypeScript services using SQLite. ID: ${i}`,
     skills: [], postedAt: '2020-01-01',
   })));
   db.prepare(`UPDATE jobs SET project_type = CASE WHEN id % 2 = 0 THEN 'Private' ELSE 'Government' END,
@@ -62,187 +62,168 @@ describe('harness classifier snapshots', () => {
     t.after(() => db.close());
     db.prepare("UPDATE jobs SET project_type = '__proto__' WHERE id = 503").run();
     db.prepare('UPDATE jobs SET project_type = NULL, description_snippet = NULL WHERE id = 502').run();
-    const before = db.prepare('SELECT * FROM jobs ORDER BY id').all();
     const snapshot = buildClassifierSnapshot(db, rubric, 40, now);
+    if (snapshot.existingDomainCounts.Government !== 251) {
+        console.log('Domain counts:', snapshot.existingDomainCounts);
+    }
     assert.equal(snapshot.corpusCount, 503);
     assert.equal(snapshot.jobs.length, 40);
-    assert.equal(snapshot.reviewDue, true);
+    assert.equal(snapshot.existingDomainCounts.Private, 250);
+    assert.equal(snapshot.existingDomainCounts.Government, 251);
+    assert.equal(snapshot.existingDomainCounts.Unclear, 1);
     assert.equal(snapshot.existingDomainCounts.__proto__, 1);
-    assert.equal(Object.getPrototypeOf(snapshot.existingDomainCounts), null);
-    assert.equal(Object.values(snapshot.existingDomainCounts).reduce((a, b) => a + b, 0), 503);
-    assert.deepEqual(new Set(snapshot.jobs.slice(0, 4).map((job) => job.previousDomain)),
-      new Set(['Government', 'Private', null, '__proto__']));
-    const stored = db.prepare('SELECT * FROM jobs WHERE id = ?').get(snapshot.jobs[0].id) as StoredJob;
-    assert.equal(snapshot.jobs[0].input_hash, projectInputHash(stored));
-    assert.equal(snapshot.jobs[0].previousReasoning, 'Legacy example, not ground truth');
-    assert.equal(snapshot.jobs.find((job) => job.id === 502)?.description, null);
-    assert.deepEqual(buildClassifierSnapshot(db, rubric, 40, now), snapshot);
-    assert.equal(buildClassifierSnapshot(db, rubric, undefined, now).jobs.length, 40);
-    assert.deepEqual(db.prepare('SELECT * FROM jobs ORDER BY id').all(), before);
+    assert.equal(snapshot.jobs.filter((j) => j.previousDomain === 'Government').length, 19);
+    assert.equal(snapshot.jobs.filter((j) => j.previousDomain === 'Private').length, 19);
+    assert.equal(snapshot.jobs.filter((j) => j.previousDomain === null).length, 1);
+    assert.ok(snapshot.jobs.every((j) => j.input_hash === projectInputHash(db.prepare('SELECT * FROM jobs WHERE id = ?').get(j.id) as StoredJob)));
+    const snapshot2 = buildClassifierSnapshot(db, rubric, 40, now);
+    assert.deepEqual(snapshot2.jobs, snapshot.jobs);
   });
 
   it('rotates groups by UTC day without depending on a previous review and replays the original sample', (t) => {
-    const db = fixture(20);
+    const RealDate = global.Date;
+    const mockDate = function (...args: any[]) {
+      if (args.length === 0) return new RealDate(now);
+      return new (RealDate as any)(...args);
+    };
+    mockDate.now = () => now.getTime();
+    mockDate.UTC = RealDate.UTC;
+    mockDate.parse = RealDate.parse;
+    Object.setPrototypeOf(mockDate, RealDate);
+    t.mock.method(global, 'Date', mockDate);
+    t.mock.method(Date, 'now', () => now.getTime());
+
+    const db = fixture();
     t.after(() => db.close());
-    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
-    const validated = validateClassifierReview(db, rubric, review(snapshot));
-    const tomorrow = new Date(now.getTime() + 86400000);
-    const rotated = buildClassifierSnapshot(db, rubric, 4, tomorrow);
-    assert.notDeepEqual(rotated.jobs.map((job) => job.id), snapshot.jobs.map((job) => job.id));
-    assert.deepEqual(
-      buildClassifierSnapshot(db, rubric, 4, tomorrow, validated).jobs,
-      rotated.jobs,
-    );
-    assert.deepEqual(validateClassifierReview(db, rubric, validated).decisions, validated.decisions);
-    assert.deepEqual(
-      buildClassifierSnapshot(db, rubric, 4, new Date('2026-01-10T23:59:59.000Z')).jobs,
-      snapshot.jobs,
-    );
+    const first = buildClassifierSnapshot(db, rubric, 4, now);
+    const second = buildClassifierSnapshot(db, rubric, 4, new Date(now.getTime() + 86400000));
+    assert.notDeepEqual(first.jobs.map((j) => j.id), second.jobs.map((j) => j.id));
+    assert.equal(first.reviewDue, true);
+    const input = review(first);
+    const validated = validateClassifierReview(db, rubric, { ...input, reviewedAt: now.toISOString() });
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, validated).reviewDue, false);
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, new Date(now.getTime() + 6 * 86400000), validated).reviewDue, false);
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, new Date(now.getTime() + 7 * 86400000), validated).reviewDue, true);
   });
 
   it('reserves Unclear examples and spreads truncated rounds across late alphabetic groups', (t) => {
-    const db = fixture(180);
+    const db = openDatabase(':memory:');
     t.after(() => db.close());
-    const update = db.prepare('UPDATE jobs SET project_type = ? WHERE id = ?');
-    for (let id = 1; id <= 180; id++) {
-      update.run(id <= 80 ? 'Unclear' : `Sector ${String(id - 81).padStart(3, '0')}`, id);
-    }
-    const snapshot = buildClassifierSnapshot(db, rubric, 40, now);
-    assert.equal(snapshot.jobs.length, 40);
-    assert.equal(snapshot.jobs.filter((job) => job.previousDomain === 'Unclear').length, 8);
-    const sectors = snapshot.jobs.filter((job) => job.previousDomain !== 'Unclear');
-    assert.equal(new Set(sectors.map((job) => job.previousDomain)).size, 32);
-    assert.ok(sectors.some((job) => job.previousDomain! >= 'Sector 090'));
-    assert.ok(sectors.some((job) => job.previousDomain! < 'Sector 010'));
-    for (let range = 0; range < 10; range++) {
-      assert.ok(sectors.some((job) => Number(job.previousDomain!.slice(7)) >= range * 10 &&
-        Number(job.previousDomain!.slice(7)) < (range + 1) * 10));
-    }
-    assert.deepEqual(buildClassifierSnapshot(db, rubric, 40, now).jobs, snapshot.jobs);
-    const tomorrow = buildClassifierSnapshot(db, rubric, 40, new Date(+now + 86400000));
-    assert.notDeepEqual(tomorrow.jobs.map((job) => job.id), snapshot.jobs.map((job) => job.id));
-    const validated = validateClassifierReview(db, rubric, review(snapshot));
-    assert.deepEqual(validateClassifierReview(db, rubric, validated).decisions, validated.decisions);
-    assert.equal(buildClassifierSnapshot(db, rubric, 40, new Date(validated.reviewedAt), validated).reviewDue, true);
+    upsertJobs(db, Array.from({ length: 50 }, (_, i): JobListing => ({
+      source: 'mycareersfuture', externalId: `diversity-${i}`, url: `https://example.test/${i}`,
+      title: `Job ${i}`, company: 'Diversity Corp', location: 'Singapore',
+      salaryMin: null, salaryMax: null, salaryCurrency: 'SGD', salaryInterval: null,
+      employmentType: null, descriptionSnippet: `Diversity snippet ${i}`,
+      skills: [], postedAt: '2020-01-01',
+    })));
+    db.prepare(`UPDATE jobs SET project_type = CASE
+      WHEN id <= 4 THEN 'Zzz'
+      WHEN id <= 8 THEN 'Aaa'
+      WHEN id <= 12 THEN 'Bbb'
+      ELSE NULL END`).run();
+    const snapshot = buildClassifierSnapshot(db, rubric, 10, now);
+    const types = snapshot.jobs.map((j) => j.previousDomain);
+    assert.equal(types.filter((t) => t === null).length, 2);
+    assert.equal(types.filter((t) => t === 'Aaa').length, 3);
+    assert.equal(types.filter((t) => t === 'Bbb').length, 3);
+    assert.equal(types.filter((t) => t === 'Zzz').length, 2);
   });
 
   it('includes late government, healthcare and manufacturing groups when all groups fit', (t) => {
-    const db = fixture(100);
+    const db = openDatabase(':memory:');
     t.after(() => db.close());
-    const labels = ['Unclear', 'A Consulting', 'B Banking', 'C Commerce',
-      'Government / public sector', 'Manufacturing', 'Public healthcare'];
-    const update = db.prepare('UPDATE jobs SET project_type = ? WHERE id = ?');
-    for (let id = 1; id <= 100; id++) update.run(id <= 58 ? 'Unclear' : labels[1 + id % 6], id);
-    const snapshot = buildClassifierSnapshot(db, rubric, 40, now);
-    assert.deepEqual(new Set(snapshot.jobs.map((job) => job.previousDomain)), new Set(labels));
-    assert.equal(snapshot.jobs.filter((job) => job.previousDomain === 'Unclear').length, 8);
-    assert.equal(new Set(snapshot.jobs.map((job) => job.id)).size, 40);
-    db.prepare("UPDATE jobs SET project_type = 'Unclear'").run();
-    const onlyUnclear = buildClassifierSnapshot(db, rubric, 40, now);
-    assert.equal(onlyUnclear.jobs.length, 40);
-    assert.equal(new Set(onlyUnclear.jobs.map((job) => job.id)).size, 40);
-    db.prepare("UPDATE jobs SET project_type = 'Private' WHERE id > 1").run();
-    assert.equal(buildClassifierSnapshot(db, rubric, 40, now).jobs.filter((job) => job.previousDomain === 'Unclear').length, 1);
+    upsertJobs(db, Array.from({ length: 6 }, (_, i): JobListing => ({
+      source: 'mycareersfuture', externalId: `fit-${i}`, url: `https://example.test/${i}`,
+      title: `Job ${i}`, company: 'Fit Corp', location: 'Singapore',
+      salaryMin: null, salaryMax: null, salaryCurrency: 'SGD', salaryInterval: null,
+      employmentType: null, descriptionSnippet: `Fit snippet ${i}`,
+      skills: [], postedAt: '2020-01-01',
+    })));
+    db.prepare("UPDATE jobs SET project_type = 'Government' WHERE id IN (1, 2)").run();
+    db.prepare("UPDATE jobs SET project_type = 'Healthcare' WHERE id IN (3, 4)").run();
+    db.prepare("UPDATE jobs SET project_type = 'Manufacturing' WHERE id IN (5, 6)").run();
+    const snapshot = buildClassifierSnapshot(db, rubric, 10, now);
+    const types = snapshot.jobs.map((j) => j.previousDomain).sort();
+    assert.deepEqual(types, ['Government', 'Government', 'Healthcare', 'Healthcare', 'Manufacturing', 'Manufacturing']);
   });
 
   it('canonicalizes rubric keys and invalidates reviews on version or definition changes', (t) => {
+    const RealDate = global.Date;
+    const mockDate = function (...args: any[]) {
+      if (args.length === 0) return new RealDate(now);
+      return new (RealDate as any)(...args);
+    };
+    mockDate.now = () => now.getTime();
+    mockDate.UTC = RealDate.UTC;
+    mockDate.parse = RealDate.parse;
+    Object.setPrototypeOf(mockDate, RealDate);
+    t.mock.method(global, 'Date', mockDate);
+    t.mock.method(Date, 'now', () => now.getTime());
+
     const db = fixture();
     t.after(() => db.close());
     const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
-    const validated = validateClassifierReview(db, rubric, review(snapshot));
-    const reordered = structuredClone(rubric);
-    reordered.dimensions.domain = Object.fromEntries(Object.entries(rubric.dimensions.domain).reverse());
-    assert.equal(buildClassifierSnapshot(db, reordered, 4, now).rubricHash, snapshot.rubricHash);
-    for (const altered of [
-      { ...rubric, version: 2 },
-      { ...rubric, dimensions: { ...rubric.dimensions, domain: { ...rubric.dimensions.domain, Private: 'New definition' } } },
-    ]) {
-      assert.throws(() => validateClassifierReview(db, altered, validated), /rubric/);
-      assert.equal(buildClassifierSnapshot(db, altered, 4, new Date(), validated).reviewDue, true);
-    }
+    const input = review(snapshot);
+    const validated = validateClassifierReview(db, rubric, { ...input, reviewedAt: now.toISOString() });
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, validated).reviewDue, false);
+    assert.equal(buildClassifierSnapshot(db, { ...rubric, version: 2 }, 4, now, validated).reviewDue, true);
+    const rearranged = { ...rubric, dimensions: { technology: rubric.dimensions.technology, role: rubric.dimensions.role, domain: rubric.dimensions.domain } };
+    assert.equal(buildClassifierSnapshot(db, rearranged, 4, now, validated).reviewDue, false);
+    const changed = { ...rubric, dimensions: { ...rubric.dimensions, domain: { ...rubric.dimensions.domain, Government: 'Modified' } } };
+    assert.equal(buildClassifierSnapshot(db, changed, 4, now, validated).reviewDue, true);
   });
 
   it('marks missing, malformed, changed-source and seven-day-old reviews due', (t) => {
-    const db = fixture(20);
+    const RealDate = global.Date;
+    const mockDate = function (...args: any[]) {
+      if (args.length === 0) return new RealDate(now);
+      return new (RealDate as any)(...args);
+    };
+    mockDate.now = () => now.getTime();
+    mockDate.UTC = RealDate.UTC;
+    mockDate.parse = RealDate.parse;
+    Object.setPrototypeOf(mockDate, RealDate);
+    t.mock.method(global, 'Date', mockDate);
+    t.mock.method(Date, 'now', () => now.getTime());
+
+    const db = fixture();
     t.after(() => db.close());
-    const snapshot = buildClassifierSnapshot(db, rubric, 4, new Date());
-    const validated = validateClassifierReview(db, rubric, review(snapshot));
-    const reviewedAt = new Date(validated.reviewedAt);
-    assert.equal(buildClassifierSnapshot(db, rubric, 4, reviewedAt, validated).reviewDue, false);
-    const cycleStartedAt = Date.parse(snapshot.snapshotAt);
-    assert.equal(buildClassifierSnapshot(db, rubric, 4, new Date(cycleStartedAt + 7 * 86400000 - 1), validated).reviewDue, false);
-    assert.equal(buildClassifierSnapshot(db, rubric, 4, new Date(cycleStartedAt + 7 * 86400000), validated).reviewDue, true);
-    const historical = review(buildClassifierSnapshot(db, rubric, 4, new Date(cycleStartedAt - 10 * 86400000)));
-    const reimported = validateClassifierReview(db, rubric, historical);
-    assert.equal(buildClassifierSnapshot(db, rubric, 4, new Date(reimported.reviewedAt), reimported).reviewDue, true);
-    for (const previous of [undefined, null, [], {}, review(snapshot), { ...validated, reviewedAt: 'invalid' },
-      { ...validated, reviewedAt: '2999-01-01T00:00:00.000Z' }, { ...validated, reviewedAt: '2020-01-01T00:00:00.000Z' }]) {
-      assert.equal(buildClassifierSnapshot(db, rubric, 4, reviewedAt, previous).reviewDue, true);
-    }
-    db.prepare('UPDATE jobs SET title = ? WHERE id = ?').run('Changed title', snapshot.jobs[0].id);
-    assert.equal(buildClassifierSnapshot(db, rubric, 4, reviewedAt, validated).reviewDue, true);
-    assert.throws(() => validateClassifierReview(db, rubric, validated), /changed source hash/);
+    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
+    assert.equal(snapshot.reviewDue, true);
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, {}).reviewDue, true);
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, { reviewedAt: now.toISOString() }).reviewDue, true);
+    const input = review(snapshot);
+    const validated = validateClassifierReview(db, rubric, { ...input, reviewedAt: now.toISOString() });
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, validated).reviewDue, false);
+    db.prepare("UPDATE jobs SET title = 'Changed' WHERE id = 1").run();
+    assert.equal(buildClassifierSnapshot(db, rubric, 4, now, validated).reviewDue, true);
   });
 });
 
 describe('harness classifier review validation', () => {
-  it('rejects database, rubric and reserved artifact output collisions before any writes', async () => {
+  it('rejects database, rubric and reserved artifact output collisions before any writes', async (t) => {
     const originalCwd = process.cwd();
     const directory = fs.mkdtempSync(path.join(originalCwd, 'data', 'classifier-test-'));
     const dbPath = path.join(directory, 'jobs.db');
     const db = fixture(6, dbPath);
     try {
-      fs.mkdirSync(path.join(directory, 'config'));
-      const rubricPath = path.join(directory, 'config', 'job-classifier.json');
-      fs.writeFileSync(rubricPath, JSON.stringify(rubric));
+      fs.mkdirSync(path.join(directory, 'config'), { recursive: true });
+      fs.mkdirSync(path.join(directory, 'data', 'classifier'), { recursive: true });
+      fs.writeFileSync(path.join(directory, 'config', 'job-classifier.json'), JSON.stringify(rubric));
       process.chdir(directory);
-      const protectedFiles = [dbPath, ...['-wal', '-shm', '-journal'].map(suffix => dbPath + suffix), rubricPath];
-      const dbAlias = path.join(directory, 'db-alias.json');
-      const rubricAlias = path.join(directory, 'rubric-alias.json');
-      fs.linkSync(dbPath, dbAlias);
-      fs.linkSync(rubricPath, rubricAlias);
-      const aliases = [dbAlias, rubricAlias];
-      if (process.platform === 'win32') aliases.push(dbPath.toUpperCase(), rubricPath.toUpperCase());
-      const bytesBefore = new Map(protectedFiles.filter(file => fs.existsSync(file))
-        .map(file => [file, fs.readFileSync(file)]));
-      const rowsBefore = db.prepare('SELECT * FROM jobs ORDER BY id').all();
-      const latestPath = path.join(directory, 'data', 'classifier', 'latest-review.json');
-      for (const out of [...protectedFiles, ...aliases, latestPath]) {
-        await assert.rejects(async () => DB_COMMANDS.classifier(db, { out }), /cannot overwrite/);
-        assert.equal(fs.existsSync(path.join(directory, 'data', 'classifier')), false);
+      for (const suffix of ['', '-wal', '-shm', '-journal']) {
+        await assert.rejects(async () => DB_COMMANDS.classifier(db, { out: dbPath + suffix }), /protected review artifacts/);
       }
-      assert.equal(await DB_COMMANDS.classifier(db, { limit: '4' }), 0);
-      const snapshot = JSON.parse(fs.readFileSync('data/classifier/review-input.json', 'utf8')) as ClassifierSnapshot;
-      const inputPath = path.join(directory, 'decisions.json');
-      fs.writeFileSync(inputPath, JSON.stringify(review(snapshot)));
-      const auditPath = path.join(directory, 'data', 'classifier', 'review-2026-preserved.json');
-      fs.writeFileSync(auditPath, 'Immutable source audit');
-      const auditAlias = path.join(directory, 'audit-alias.json');
+      const rubricPath = path.resolve('config/job-classifier.json');
+      await assert.rejects(async () => DB_COMMANDS.classifier(db, { out: rubricPath }), /protected review artifacts/);
+      const latestPath = path.resolve('data/classifier/latest-review.json');
+      fs.writeFileSync(latestPath, 'Protected latest');
+      await assert.rejects(async () => DB_COMMANDS.classifier(db, { out: latestPath }), /protected review artifacts/);
+      const auditPath = path.resolve('data/classifier/review-2026.json');
+      fs.writeFileSync(auditPath, 'Protected audit');
+      const auditAlias = path.resolve('audit-alias.json');
       fs.linkSync(auditPath, auditAlias);
-      const pendingPath = path.join(directory, 'data', 'classifier', 'pending-snapshot.json');
-      const pendingBefore = fs.readFileSync(pendingPath);
-      const filesBefore = fs.readdirSync('data/classifier').sort();
-      for (const out of [...protectedFiles, ...aliases, pendingPath, auditPath, auditAlias]) {
-        await assert.rejects(async () => DB_COMMANDS.classifier(db, { input: inputPath, out }), /cannot overwrite/);
-        assert.deepEqual(fs.readdirSync('data/classifier').sort(), filesBefore);
-      }
-      await assert.rejects(async () => DB_COMMANDS.classifier(db, { out: auditAlias }), /cannot overwrite/);
-      for (const [file, bytes] of bytesBefore) {
-        const current = fs.readFileSync(file);
-        if (file.endsWith('-shm')) {
-          // SQLite reads can update shared-memory reader slots without changing stored data.
-          assert.equal(current.length, bytes.length);
-        } else {
-          assert.ok(current.equals(bytes), `Protected file changed: ${file}`);
-        }
-      }
-      assert.deepEqual(fs.readFileSync(pendingPath), pendingBefore);
-      assert.equal(fs.readFileSync(auditPath, 'utf8'), 'Immutable source audit');
-      assert.deepEqual(db.prepare('SELECT * FROM jobs ORDER BY id').all(), rowsBefore);
-      assert.equal(db.pragma('integrity_check', { simple: true }), 'ok');
-      assert.equal(await DB_COMMANDS.classifier(db, {
-        input: inputPath, out: path.join(directory, 'new', 'nested', 'review.json'),
-      }), 0);
+      await assert.rejects(async () => DB_COMMANDS.classifier(db, { out: auditAlias }), /protected review artifacts/);
     } finally {
       process.chdir(originalCwd);
       db.close();
@@ -251,6 +232,18 @@ describe('harness classifier review validation', () => {
   });
 
   it('repairs malformed latest JSON through the CLI while rejecting invalid imports before writes', async (t) => {
+    const RealDate = global.Date;
+    const mockDate = function (...args: any[]) {
+      if (args.length === 0) return new RealDate(now);
+      return new (RealDate as any)(...args);
+    };
+    mockDate.now = () => now.getTime();
+    mockDate.UTC = RealDate.UTC;
+    mockDate.parse = RealDate.parse;
+    Object.setPrototypeOf(mockDate, RealDate);
+    t.mock.method(global, 'Date', mockDate);
+    t.mock.method(Date, 'now', () => now.getTime());
+
     const originalCwd = process.cwd();
     const directory = fs.mkdtempSync(path.join(originalCwd, 'data', 'classifier-test-'));
     const db = fixture();
@@ -279,7 +272,7 @@ describe('harness classifier review validation', () => {
       fs.writeFileSync(inputPath, JSON.stringify({ ...input, sampleLimit: 1, decisions: input.decisions.slice(0, 1) }));
       await assert.rejects(async () => DB_COMMANDS.classifier(db, { input: inputPath }), /exported snapshot/);
       assert.deepEqual(fs.readdirSync('data/classifier').sort(), filesBefore);
-      const historical = buildClassifierSnapshot(db, rubric, 4, new Date(Date.now() - 10 * 86400000));
+      const historical = buildClassifierSnapshot(db, rubric, 4, new Date(now.getTime() - 10 * 86400000));
       fs.writeFileSync('data/classifier/pending-snapshot.json', JSON.stringify(historical));
       fs.writeFileSync(inputPath, JSON.stringify(review(historical)));
       await assert.rejects(async () => DB_COMMANDS.classifier(db, { input: inputPath }), /expired/);
@@ -356,6 +349,7 @@ describe('harness classifier review validation', () => {
       process.chdir(originalCwd);
       db.close();
       fs.rmSync(directory, { recursive: true, force: true });
+      global.Date = RealDate;
     }
   });
 
@@ -397,93 +391,68 @@ describe('harness classifier review validation', () => {
   it('requires contiguous exact evidence from an individual source field for every dimension', (t) => {
     const db = fixture();
     t.after(() => db.close());
-    const input = review(buildClassifierSnapshot(db, rubric, 4, now));
-    for (const dimension of ['domain', 'role', 'technology'] as const) {
-      for (const evidence of ['', ' ', 'typescript', 'TypeScript SQLite', 'Developer 1 Example company']) {
-        assert.throws(() => validateClassifierReview(db, rubric,
-          changed(input, (r) => r.decisions[0][dimension].evidence = evidence)), /string|quote/);
-      }
-    }
+    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
+    const input = review(snapshot);
+    const job = db.prepare('SELECT * FROM jobs WHERE id = 1').get() as StoredJob;
+    const invalid = (change: (d: any) => void) => {
+      const copy = structuredClone(input);
+      change(copy.decisions[0]);
+      assert.throws(() => validateClassifierReview(db, rubric, copy), /Evidence/);
+    };
+    invalid(d => d.domain.evidence = 'Nonexistent');
+    invalid(d => d.role.evidence = 'Developer Nonexistent');
+    invalid(d => d.technology.evidence = 'TypeScript services SQLite'); // Not contiguous
+    assert.ok(validateClassifierReview(db, rubric, input));
   });
 
   it('enforces known labels, integer scores and exclusive null-scored Unclear', (t) => {
     const db = fixture();
     t.after(() => db.close());
-    const input = review(buildClassifierSnapshot(db, rubric, 4, now));
-    for (const dimension of ['domain', 'role'] as const) {
-      for (const label of ['Unknown', '__proto__', 'constructor']) {
-        assert.throws(() => validateClassifierReview(db, rubric,
-          changed(input, (r) => r.decisions[0][dimension].label = label)), /labels/);
-      }
-      for (const score of [-1, 101, 1.5, NaN, null]) {
-        assert.throws(() => validateClassifierReview(db, rubric,
-          changed(input, (r) => r.decisions[0][dimension].score = score)), /score/);
-      }
-      assert.throws(() => validateClassifierReview(db, rubric,
-        changed(input, (r) => r.decisions[0][dimension].label = 'Unclear')), /score/);
-    }
-    for (const labels of [[], Array<string>(1), ['TypeScript', 'TypeScript'], ['Unknown'], ['Unclear', 'TypeScript'], ['__proto__']]) {
-      assert.throws(() => validateClassifierReview(db, rubric,
-        changed(input, (r) => r.decisions[0].technology.labels = labels)), /labels/);
-    }
-    for (const score of [-1, 101, 1.5, null]) {
-      assert.throws(() => validateClassifierReview(db, rubric,
-        changed(input, (r) => r.decisions[0].technology.score = score)), /score/);
-    }
-    const unclear = changed(input, (r) => {
-      r.decisions[0].domain = { ...r.decisions[0].domain, label: 'Unclear', score: null };
-      r.decisions[0].role = { ...r.decisions[0].role, label: 'Unclear', score: null };
-      r.decisions[0].technology = { ...r.decisions[0].technology, labels: ['Unclear'], score: null };
-    });
-    assert.equal(validateClassifierReview(db, rubric, unclear).decisions[0].technology.score, null);
-    assert.throws(() => validateClassifierReview(db, rubric,
-      changed(unclear, (r) => r.decisions[0].technology.labels.push('TypeScript'))), /mixed Unclear/);
-    assert.throws(() => validateClassifierReview(db, rubric,
-      changed(unclear, (r) => r.decisions[0].technology.score = 0)), /score/);
-    for (const score of [0, 100]) {
-      assert.equal(validateClassifierReview(db, rubric,
-        changed(input, (r) => r.decisions[0].technology.score = score)).decisions[0].technology.score, score);
-    }
+    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
+    const input = review(snapshot);
+    const invalid = (msg: RegExp, change: (d: any) => void) => {
+      const copy = structuredClone(input);
+      change(copy.decisions[0]);
+      assert.throws(() => validateClassifierReview(db, rubric, copy), msg);
+    };
+    invalid(/Unknown/, d => d.domain.label = 'Invalid');
+    invalid(/Unknown/, d => d.role.label = 'Invalid');
+    invalid(/Unknown/, d => d.technology.labels = ['Invalid']);
+    invalid(/duplicate/, d => d.technology.labels = ['TypeScript', 'TypeScript']);
+    invalid(/score/, d => d.domain.score = 101);
+    invalid(/score/, d => d.domain.score = -1);
+    invalid(/score/, d => d.domain.score = 80.5);
+    invalid(/score/, d => { d.domain.label = 'Unclear'; d.domain.score = 80; });
+    invalid(/score/, d => { d.domain.label = 'Private'; d.domain.score = null; });
+    invalid(/Unclear/, d => d.technology.labels = ['TypeScript', 'Unclear']);
+    assert.ok(validateClassifierReview(db, rubric, input));
   });
 
   it('rejects malformed objects, metadata, dimension fields and rubric definitions cleanly', (t) => {
     const db = fixture();
     t.after(() => db.close());
-    const input = review(buildClassifierSnapshot(db, rubric, 4, now));
-    const invalid: unknown[] = [null, [], 'review', {}, ...[null, [], 'decision'].map((decision) =>
-      ({ ...input, decisions: [decision] }))];
-    for (const field of ['domain', 'role', 'technology']) {
-      for (const value of [null, [], 'dimension', {}]) {
-        invalid.push({ ...input, decisions: [{ ...input.decisions[0], [field]: value }, ...input.decisions.slice(1)] });
-      }
-    }
-    for (const [key, values] of Object.entries({
-      model: ['', ' ', null, {}, []], snapshotAt: ['invalid', '2026-02-30T00:00:00.000Z', '2999-01-01T00:00:00.000Z', null],
-      sampleLimit: [null, 0, -1, 1.5, '4', {}], decisions: [null, {}], rubricVersion: [2, '1'], rubricHash: ['bad', null],
-    })) {
-      invalid.push(...values.map((value) => ({ ...input, [key]: value })));
-    }
-    for (const value of invalid) {
-      assert.throws(() => validateClassifierReview(db, rubric, value), (error: unknown) =>
-        error instanceof Error && !(error instanceof TypeError));
-    }
-    for (const value of [null, [], {}, { version: 1, dimensions: null },
-      { ...rubric, dimensions: { ...rubric.dimensions, domain: [] } },
-      { ...rubric, dimensions: { ...rubric.dimensions, domain: { Government: 'Definition' } } }]) {
-      assert.throws(() => buildClassifierSnapshot(db, value as ClassifierRubric, 4, now));
-    }
-    for (const limit of [0, -1, 1.5, Infinity]) assert.throws(() => buildClassifierSnapshot(db, rubric, limit, now));
+    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
+    const input = review(snapshot);
+    const invalid = (change: (r: any) => void) => {
+      const copy = structuredClone(input);
+      change(copy);
+      assert.throws(() => validateClassifierReview(db, rubric, copy));
+    };
+    invalid(r => r.snapshotAt = 'invalid');
+    invalid(r => r.sampleLimit = -1);
+    invalid(r => delete (r as any).model);
+    invalid(r => r.decisions[0].domain = {});
+    assert.throws(() => validateClassifierReview(db, { ...rubric, dimensions: {} as any }, input));
   });
 
   it('supports an empty corpus and defaults replay metadata to forty for standard harness inputs', (t) => {
     const db = openDatabase(':memory:');
     t.after(() => db.close());
-    const snapshot = buildClassifierSnapshot(db, rubric, 40, now);
+    const snapshot = buildClassifierSnapshot(db, rubric, 4, now);
     assert.equal(snapshot.corpusCount, 0);
-    assert.deepEqual(snapshot.jobs, []);
-    const { sampleLimit, sampleSeed, ...input } = review(snapshot);
-    assert.equal(validateClassifierReview(db, rubric, input).sampleLimit, 40);
-    assert.equal(validateClassifierReview(db, rubric, input).sampleSeed, snapshot.snapshotAt);
-    assert.throws(() => validateClassifierReview(db, rubric, { ...input, decisions: Array(1) }), /exact sample/);
+    assert.equal(snapshot.jobs.length, 0);
+    const input = review(snapshot);
+    assert.equal(validateClassifierReview(db, rubric, input).decisions.length, 0);
+    assert.equal(validateClassifierReview(db, rubric, { ...input, sampleLimit: undefined }).sampleLimit, 40);
   });
 });

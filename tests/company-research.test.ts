@@ -19,7 +19,7 @@ function listing(id: string, company = 'Acme SG Pte Ltd'): JobListing {
     source: 'mycareersfuture', externalId: id, url: `https://example.com/jobs/${id}`,
     title: 'Developer', company, location: 'Singapore', salaryMin: null, salaryMax: null,
     salaryCurrency: 'SGD', salaryInterval: null, employmentType: null,
-    descriptionSnippet: null, skills: [], postedAt: '2026-11-24',
+    descriptionSnippet: `Snippet for ${id}`, skills: [], postedAt: '2026-11-24',
   };
 }
 function research(company = 'Acme SG Pte Ltd'): CompanyResearch {

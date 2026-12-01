@@ -8,6 +8,7 @@ Run commands from the workspace root, alongside the development checks required 
   ```
   Require exit code 0 with no diagnostics. Add other affected test paths when appropriate.
 - Use `TestContext.mock.method` and restore mocks through the mock API. Assigning to a Node module member such as `fs.lstatSync` can compile incorrectly because its declaration is readonly even when the assignment works at runtime.
+- **Date Mocking**: When mocking the `Date` object, ensure that static methods such as `Date.now()`, `Date.parse()`, and `Date.UTC` are also covered to maintain consistency across the entire call stack, especially for expiration and non-future validation checks.
 - SQLite SELECT operations can update WAL shared-memory reader bookkeeping. In an isolated preservation fixture, compare database and WAL bytes, stored rows and integrity, and SHM size when present. Do not require every SHM byte to remain unchanged after a read.
 - A bounded exemplar count does not bound corpus-loading memory: inventory currently materializes the corpus with `SELECT *`. Include corpus size and source-text size when describing resource costs.
 - Per-job batches stream rows and retain at most 100 sources; filter queries can still scan all candidate rows to find matches. Apply classification/date predicates before LIMIT and test a matching row beyond the initial limit. Row and input-byte caps do not bound total process memory: decoded objects and serialized output also contribute, and artifact guards scale with the retained artifact directory.

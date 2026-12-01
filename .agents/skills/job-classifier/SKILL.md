@@ -1,7 +1,7 @@
 ---
 name: job-classifier
 description: Classify stored jobs with the acting harness model using a versioned rubric and real examples. Use for job classification, classifier building, periodic review, or the tracker full workflow.
-version: 1.2.1
+version: 1.2.2
 ---
 
 # Job Classifier
@@ -15,6 +15,7 @@ Use the acting agent's model. Do not call Jev, an external model API, train weig
 - The rubric defines domain and role as single choices and technology relevance as multiple independent labels.
 - The existing database's project assessments are provisional examples, not human-verified truth. Check the actual listing before accepting an old label.
 - Bootstrap from the complete stored corpus, across all statuses and ages. The export includes corpus counts and a bounded, diverse sample for detailed review. Do not describe sample review as classification of every stored job.
+- **Deduplication Caveat**: Content-based deduplication in the database can merge jobs with identical descriptions. When creating test fixtures, ensure `descriptionSnippet` includes unique identifiers to prevent accidental merging.
 
 ## Build or periodically review the classifier
 

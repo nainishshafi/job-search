@@ -1,7 +1,7 @@
 ---
 name: job-search-tracker
 description: Manage Singapore IT jobs in SQLite. Use for full searches, saved/applied jobs, stats, status updates, board discovery, project assessments, or company web research including Glassdoor and founders.
-version: 1.10.0
+version: 1.10.1
 ---
 
 # Job Search Tracker
@@ -23,6 +23,7 @@ node --import tsx src/cli.ts full
 - Use `--query "Python"` to run just one search. Other optional flags: `--limit 30` (the full-search default, per source and keyword), `--days 7`, `--sources <list>`, `--out <path>`, `--db <path>`. Carry the chosen `--days` and `--db` into the analysis export, and the chosen `--db` and final `--out` into the review import.
 - Live scraping requires outbound network access (`BypassSandbox: true` if sandbox blocks network).
 - **Age Filter**: The scraper strictly respects the `--days` limit (default 7) and stops early once it encounters jobs older than the threshold to optimize performance.
+- **Deduplication**: The database implements content-based deduplication (`source`, `company`, `title`, `location`, `description_snippet`). If a job is re-posted with a new ID but identical content, it will be merged into the existing record, preserving status and notes.
 - Do not run `--help`, `package.json` checks, or ad-hoc SQLite/PowerShell queries.
 - The `full` CLI command performs scraping and creates a preliminary report; it does not invoke a model or perform company research. After scraping, automatically complete workflow 6 (pending project review and import), then workflow 7 (pending company export → actual LLM web searches → validated company import → final report). Do not reanalyze valid results, stop after scraping, or ask for separate authorization.
 - **Deterministic Check**: After research import, run `node --import tsx src/cli.ts check --days 7 --input <final-report.html>` with the selected `--days` and `--db`. This verifies pipeline completeness and that the delivered HTML defaults to newest posting first with correctly ordered job data. The full run is successful only if the check passes.

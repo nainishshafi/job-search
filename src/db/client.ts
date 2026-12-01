@@ -120,6 +120,13 @@ export function upsertJobs(
     'SELECT company, company_research_json FROM jobs WHERE source = ? AND external_id = ?',
   );
 
+  const contentDuplicateStmt = db.prepare(`
+    SELECT external_id FROM jobs
+    WHERE source = ? AND company = ? AND title = ? AND location = ?
+      AND (description_snippet = ? OR (description_snippet IS NULL AND ? IS NULL))
+    LIMIT 1
+  `);
+
   const upsertStmt = db.prepare(`
     INSERT INTO jobs (
       source, external_id, url, title, company, location,
@@ -143,10 +150,17 @@ export function upsertJobs(
       description_snippet = COALESCE(excluded.description_snippet, jobs.description_snippet),
       skills_json = COALESCE(excluded.skills_json, jobs.skills_json),
       posted_at = COALESCE(excluded.posted_at, jobs.posted_at),
+      status = CASE
+        WHEN (excluded.posted_at IS NOT NULL AND excluded.posted_at > COALESCE(jobs.posted_at, ''))
+          OR (excluded.title IS NOT jobs.title OR excluded.company IS NOT jobs.company)
+        THEN
+          CASE WHEN jobs.status IN ('new', 'archived') THEN 'new' ELSE jobs.status END
+        ELSE jobs.status END,
       project_analyzed_at = CASE
         WHEN excluded.title IS NOT jobs.title
           OR excluded.company IS NOT jobs.company
           OR COALESCE(excluded.description_snippet, jobs.description_snippet) IS NOT jobs.description_snippet
+          OR COALESCE(excluded.skills_json, jobs.skills_json) IS NOT jobs.skills_json
         THEN NULL ELSE jobs.project_analyzed_at END,
       company_research_json = excluded.company_research_json,
       last_seen_at = datetime('now')
@@ -164,8 +178,26 @@ export function upsertJobs(
         researchCache.set(job.company, rows.find((row) =>
           readCompanyResearch(row.company_research_json, job.company))?.company_research_json ?? null);
       }
-      const existing = existsStmt.get(job.source, job.externalId) as
+
+      let existing = existsStmt.get(job.source, job.externalId) as
         { company: string; company_research_json: string | null } | undefined;
+
+      // Secondary duplicate check: same source, company, title, location, and snippet but different externalId.
+      // This catches re-posts on the same platform that were assigned a new ID.
+      if (!existing) {
+        const contentDup = contentDuplicateStmt.get(
+          job.source, job.company, job.title, job.location, job.descriptionSnippet, job.descriptionSnippet
+        ) as { external_id: string } | undefined;
+
+        if (contentDup) {
+          // Re-map to the existing record's ID to trigger an UPDATE instead of a new INSERT.
+          const oldId = job.externalId;
+          job.externalId = contentDup.external_id;
+          existing = existsStmt.get(job.source, job.externalId) as
+            { company: string; company_research_json: string | null } | undefined;
+        }
+      }
+
       const companyResearch = existing?.company === job.company &&
         readCompanyResearch(existing.company_research_json, job.company)
         ? existing.company_research_json : researchCache.get(job.company);

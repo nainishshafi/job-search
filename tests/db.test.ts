@@ -48,7 +48,7 @@ describe('SQLite job tracker', () => {
     const now = new Date('2026-11-23T12:00:00Z');
     upsertJobs(db, Array.from({ length: 503 }, (_, i) => makeJob({
       externalId: `recent-${i}`,
-      descriptionSnippet: 'Build applications for a government agency.',
+      descriptionSnippet: `Build applications for a government agency. ID: ${i}`,
       postedAt: '2026-11-23',
     })));
     upsertJobs(db, [
@@ -85,7 +85,7 @@ describe('SQLite job tracker', () => {
     assert.equal(result.counts.Unclear, 1);
     const stored = db.prepare('SELECT * FROM jobs WHERE id = ?').get(first.id) as Record<string, unknown>;
     assert.equal(stored.project_probability, 83);
-    assert.equal(stored.project_evidence, 'Build applications for a government agency.');
+    assert.equal(stored.project_evidence, first.description_snippet);
     assert.equal(stored.project_analysis_method, 'llm');
     assert.equal(stored.project_analysis_model, 'test-model');
     assert.ok(stored.project_analyzed_at);
@@ -107,7 +107,7 @@ describe('SQLite job tracker', () => {
     t.after(() => db.close());
     const now = new Date('2026-11-23T12:00:00Z');
     upsertJobs(db, ['valid', 'unclear', 'changed', 'legacy', 'missing'].map((externalId) =>
-      makeJob({ externalId, postedAt: '2026-11-23' })));
+      makeJob({ externalId, descriptionSnippet: `Snippet for ${externalId}`, postedAt: '2026-11-23' })));
     const review = {
       model: 'original-model', snapshotAt: now.toISOString(), days: 7,
       decisions: getPendingProjectJobs(db, 7, now).map((job) => ({
@@ -119,9 +119,9 @@ describe('SQLite job tracker', () => {
     };
     saveLlmProjectReview(db, review);
     // A routine refresh must not invalidate a completed assessment.
-    upsertJobs(db, [makeJob({ externalId: 'valid', postedAt: '2026-11-23' })]);
+    upsertJobs(db, [makeJob({ externalId: 'valid', descriptionSnippet: 'Snippet for valid', postedAt: '2026-11-23' })]);
     const preserved = db.prepare("SELECT * FROM jobs WHERE external_id IN ('valid', 'unclear') ORDER BY id").all();
-    upsertJobs(db, [makeJob({ externalId: 'changed', title: 'New project title', postedAt: '2026-11-23' })]);
+    upsertJobs(db, [makeJob({ externalId: 'changed', title: 'New project title', descriptionSnippet: 'Snippet for changed', postedAt: '2026-11-23' })]);
     db.prepare("UPDATE jobs SET project_analysis_method = 'rules' WHERE external_id = ?").run('legacy');
     db.prepare('UPDATE jobs SET project_analysis_model = NULL WHERE external_id = ?').run('missing');
     const pending = getPendingProjectJobs(db, 7, now);
@@ -348,9 +348,9 @@ describe('SQLite job tracker', () => {
       assert.deepEqual(emptyStats.recentRuns, []);
 
       upsertJobs(db, [
-        makeJob({ source: 'jobstreet', externalId: 'js-1' }),
-        makeJob({ source: 'jobstreet', externalId: 'js-2' }),
-        makeJob({ source: 'mycareersfuture', externalId: 'mcf-1' }),
+        makeJob({ source: 'jobstreet', externalId: 'js-1', title: 'JS 1' }),
+        makeJob({ source: 'jobstreet', externalId: 'js-2', title: 'JS 2' }),
+        makeJob({ source: 'mycareersfuture', externalId: 'mcf-1', title: 'MCF 1' }),
       ]);
       const [firstJs] = listJobs(db, { source: 'jobstreet' });
       updateJobStatus(db, firstJs.id, 'saved');
